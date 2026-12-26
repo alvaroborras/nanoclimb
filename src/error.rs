@@ -1,5 +1,7 @@
 use std::{fmt, io, path::PathBuf};
 
+use crate::cost::TurnFailure;
+
 #[derive(Debug)]
 pub enum Error {
     Usage(String),
@@ -19,6 +21,13 @@ pub enum Error {
     },
     AgentFailed {
         phase: &'static str,
+        detail: String,
+    },
+    /// The agent failed and `nanocode` reported why, so the caller can tell a login that is out
+    /// of allowance from a turn worth retrying.
+    AgentTurnFailed {
+        phase: &'static str,
+        failure: TurnFailure,
         detail: String,
     },
 }
@@ -63,6 +72,15 @@ impl fmt::Display for Error {
             Self::AgentFailed { phase, detail } => {
                 write!(formatter, "{phase} agent failed: {detail}")
             }
+            Self::AgentTurnFailed {
+                phase,
+                failure,
+                detail,
+            } => write!(
+                formatter,
+                "{phase} agent failed ({}): {detail}",
+                failure.describe()
+            ),
         }
     }
 }
@@ -75,7 +93,8 @@ impl std::error::Error for Error {
             Self::Usage(_)
             | Self::PlanInvalid(_)
             | Self::EvalFailed { .. }
-            | Self::AgentFailed { .. } => None,
+            | Self::AgentFailed { .. }
+            | Self::AgentTurnFailed { .. } => None,
         }
     }
 }

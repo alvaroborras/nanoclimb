@@ -62,6 +62,9 @@ pub(crate) struct LiveRefereeState<'a> {
     pub(crate) turn_time_offset_secs: f64,
     pub(crate) prior_steps: Vec<StepDigest>,
     pub(crate) last_observed_model: Option<String>,
+    /// The context window `nanocode` last reported for this leg's model, which is the window it
+    /// compacts against. Preferred over the local model table; `--context-window` still wins.
+    pub(crate) last_context_window: Option<u64>,
     pub(crate) peak_ctx: u64,
     pub(crate) last_check_ctx: u64,
     pub(crate) last_check_steps: usize,
@@ -512,6 +515,7 @@ impl LiveRefereeState<'_> {
         let effective_model = self.model.or(self.last_observed_model.as_deref());
         let ctx_window = self
             .context_window_override
+            .or(self.last_context_window)
             .unwrap_or_else(|| default_context_window_tokens(effective_model));
         let min_ctx = min_context_tokens_before_referee(ctx_window, self.consecutive_stalls);
         if self.peak_ctx < min_ctx {
@@ -585,6 +589,9 @@ fn maybe_trigger_referee_reset(
     {
         hook.last_observed_model = Some(obs.to_owned());
     }
+    if let Some(window) = telemetry.context_window_tokens() {
+        hook.last_context_window = Some(window);
+    }
     let current_steps = telemetry.steps();
     let total_steps = hook.prior_steps.len() + current_steps.len();
     if total_steps < MIN_CALLS_BEFORE_REFEREE {
@@ -600,6 +607,7 @@ fn maybe_trigger_referee_reset(
         .or(hook.last_observed_model.as_deref());
     let ctx_window = hook
         .context_window_override
+        .or(hook.last_context_window)
         .unwrap_or_else(|| default_context_window_tokens(effective_model));
     let interval = (ctx_window / CONTEXT_CHECK_FRACTION_DIVISOR).max(1);
     // If automatic context compaction shrinks `live_ctx` significantly below `last_check_ctx`,

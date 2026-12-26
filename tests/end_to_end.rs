@@ -2214,3 +2214,403 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn nanocode_reported_billing_context_window_and_failure_are_preferred() {
+    let line = |seq: u32, kind: &str, payload: &str| {
+        format!(
+            r#"{{"protocol_version":1,"request_id":"r1","seq":{seq},"type":"{kind}","payload":{payload}}}"#
+        )
+    };
+    let opus_usage = r#""usage":{"input_tokens":350000,"input_tokens_details":{"cached_tokens":200000,"cache_write_tokens":50000},"output_tokens":15500}"#;
+    let usd = |raw: &str| NanoUsd::parse_decimal(raw).expect("decimal usd");
+
+    // 1. A producer that predates these fields: local table, no window, no typed failure.
+    let mut legacy = TurnTelemetry::new();
+    legacy.observe_json_line(&line(
+        1,
+        "model.call.started",
+        r#"{"call_index":1,"model":"claude-opus-5-5"}"#,
+    ));
+    legacy.observe_json_line(&line(
+        2,
+        "model.call.completed",
+        &format!(r#"{{"call_index":1,"model":"claude-opus-5-5",{opus_usage}}}"#),
+    ));
+    legacy.observe_json_line(&line(
+        3,
+        "run.failed",
+        r#"{"status":"failed","error":"boom"}"#,
+    ));
+    assert_eq!(legacy.context_window_tokens(), None);
+    assert_eq!(legacy.cost(), usd("1.0"));
+    assert_eq!(legacy.terminal_status(), Some("failed"));
+    assert!(legacy.failure().is_none());
+
+    // 2. `payload.billing` wins over the local table; statuses without an amount fall back to it.
+    let mut billed = TurnTelemetry::new();
+    billed.observe_json_line(&line(
+        1,
+        "model.call.started",
+        r#"{"call_index":1,"model":"gpt-6.2-astra","context_window":{"tokens":400000,"auto_compact_token_limit":360000}}"#,
+    ));
+    assert_eq!(billed.context_window_tokens(), Some(400_000));
+    billed.observe_json_line(&line(
+        2,
+        "model.call.completed",
+        &format!(
+            r#"{{"call_index":1,"model":"claude-opus-5-5",{opus_usage},"billing":{{"service_tier":"priority","cost_status":"estimated_from_usage","cost_nano_usd":1680000000}}}}"#
+        ),
+    ));
+    assert_eq!(billed.cost(), usd("1.68"));
+    billed.observe_json_line(&line(
+        3,
+        "model.call.completed",
+        &format!(
+            r#"{{"call_index":2,"model":"claude-opus-5-5",{opus_usage},"billing":{{"service_tier":"standard","cost_status":"reported_by_provider","cost_nano_usd":0}}}}"#
+        ),
+    ));
+    assert_eq!(
+        billed.cost(),
+        usd("1.68"),
+        "a provider price of zero is a price"
+    );
+    for status in ["unpriced", "usage_not_reported", "settled_in_credits"] {
+        let mut fallback = TurnTelemetry::new();
+        fallback.observe_json_line(&line(
+            1,
+            "model.call.completed",
+            &format!(
+                r#"{{"call_index":1,"model":"claude-opus-5-5",{opus_usage},"billing":{{"service_tier":"standard","cost_status":"{status}"}}}}"#
+            ),
+        ));
+        assert_eq!(
+            fallback.cost(),
+            usd("1.0"),
+            "{status} must use the local table"
+        );
+    }
+
+    // 3. A replayed call was charged when it first ran.
+    billed.observe_json_line(&line(
+        4,
+        "model.call.completed",
+        &format!(
+            r#"{{"call_index":1,"model":"claude-opus-5-5",{opus_usage},"timing":{{"replayed":true}}}}"#
+        ),
+    ));
+    assert_eq!(billed.cost(), usd("1.68"));
+    assert_eq!(billed.model_calls(), 3);
+
+    // 4. The terminal price replaces the call sum but does not cover calls outside the turn.
+    billed.observe_json_line(&line(
+        5,
+        "model.call.completed",
+        r#"{"call_index":3,"model":"gemini-4-neon","outside_turn_usage":true,"usage":{"input_tokens":10,"output_tokens":1},"billing":{"service_tier":"standard","cost_status":"estimated_from_usage","cost_nano_usd":250000000}}"#,
+    ));
+    assert_eq!(billed.cost(), usd("1.93"));
+    billed.observe_json_line(&line(
+        6,
+        "run.completed",
+        r#"{"status":"completed","cost_usd":2.0,"cost_status":"estimated_from_usage"}"#,
+    ));
+    assert_eq!(billed.cost(), usd("2.25"));
+    assert!(billed.failure().is_none());
+
+    // 5. A typed failure keeps its kind, the provider's retry advice and the limit's reset.
+    let mut limited = TurnTelemetry::new();
+    limited.observe_json_line(&line(
+        1,
+        "run.failed",
+        r#"{"status":"failed","error":"usage limit reached","failure":{"kind":"usage_limit","provider_retryable":false,"limit_resets_after_ms":14400000}}"#,
+    ));
+    let failure = limited.failure().expect("typed failure");
+    assert_eq!(failure.kind, "usage_limit");
+    assert_eq!(failure.provider_retryable, Some(false));
+    assert_eq!(failure.retry_after_ms, None);
+    assert_eq!(failure.limit_resets_after_ms, Some(14_400_000));
+    assert!(failure.blocks_login());
+    assert_eq!(
+        failure.describe(),
+        "usage_limit, resets in 4h 0m, provider says do not retry"
+    );
+
+    let mut throttled = TurnTelemetry::new();
+    throttled.observe_json_line(&line(
+        1,
+        "run.failed",
+        r#"{"status":"failed","failure":{"kind":"rate_limit","retry_after_ms":1200}}"#,
+    ));
+    let failure = throttled.failure().expect("typed failure");
+    assert!(!failure.blocks_login());
+    assert_eq!(failure.describe(), "rate_limit, retry after 2s");
+}
+
+#[test]
+fn typed_turn_failures_stop_a_blocked_login_and_honor_retry_after() {
+    let root = make_temp_dir("typed-failures");
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let mock = root.join("mock_failing_nc.py");
+    // MOCK_FAILURE is the `payload.failure` object; MOCK_FAIL_MODEL limits it to one --model;
+    // MOCK_FAIL_ONCE makes only the first worker attempt fail.
+    fs::write(
+        &mock,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+
+args = sys.argv[1:]
+model = args[args.index("--model") + 1] if "--model" in args else None
+os.chdir(args[args.index("-C") + 1])
+_ = sys.stdin.read()
+
+def emit(seq, kind, payload):
+    print(json.dumps({"protocol_version":1,"request_id":"rf","seq":seq,"type":kind,"payload":payload}), flush=True)
+
+marker = pathlib.Path(os.environ["MOCK_STATE_DIR"]) / "attempts"
+attempts = int(marker.read_text()) if marker.exists() else 0
+marker.write_text(str(attempts + 1))
+fail_model = os.environ.get("MOCK_FAIL_MODEL")
+fails = (fail_model is None or fail_model == model) and not (
+    os.environ.get("MOCK_FAIL_ONCE") and attempts > 0
+)
+emit(1, "input.accepted", {"session_id":"s-fail","turn_id":"t1","item_id":"i1","kind":"prompt"})
+if fails:
+    emit(2, "run.failed", {"status":"failed","error":"provider refused the request","failure":json.loads(os.environ["MOCK_FAILURE"])})
+    sys.exit(1)
+pathlib.Path("solver.py").write_text("def answer():\n    return 42\n\ndef cycles():\n    return 300\n")
+subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+emit(2, "tool.call", {"call_id":"c1","tool":"Edit","arguments":{"file_path":"solver.py"}})
+emit(3, "run.completed", {"status":"completed","cost_usd":0.5})
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |label: &str, models: &[&str], legs: &str, env: &[(&str, &str)]| {
+        let case = root.join(label);
+        let repo = stage_sample_repo(&case);
+        let state = case.join("mock_state");
+        fs::create_dir_all(&state).unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock.to_str().unwrap(),
+        ]);
+        for model in models {
+            cmd.args(["--model", model]);
+        }
+        cmd.args([
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--no-referee",
+            "--legs",
+            legs,
+            "--yes",
+            "Minimize cycles",
+        ]);
+        cmd.env("MOCK_STATE_DIR", &state);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().expect("run nanoclimb against failing mock");
+        let attempts: u32 = fs::read_to_string(state.join("attempts"))
+            .map_or(0, |raw| raw.trim().parse().expect("attempt count"));
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            attempts,
+        )
+    };
+    let usage_limit =
+        r#"{"kind":"usage_limit","provider_retryable":false,"limit_resets_after_ms":14400000}"#;
+
+    // 1. One model, allowance used up: a fresh leg cannot succeed, so the run stops after one
+    //    attempt and says why, instead of retrying ten times.
+    let (ok, stderr, attempts) = run(
+        "usage-limit",
+        &["solo-model"],
+        "2",
+        &[("MOCK_FAILURE", usage_limit)],
+    );
+    assert!(!ok, "a blocked login must fail the run:\n{stderr}");
+    assert_eq!(attempts, 1, "blocked login was retried:\n{stderr}");
+    assert!(!stderr.contains("retrying after"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "worker agent failed (usage_limit, resets in 4h 0m, provider says do not retry)"
+        ),
+        "{stderr}"
+    );
+
+    // 2. Same for refused credentials.
+    let (ok, stderr, attempts) = run(
+        "auth",
+        &["solo-model"],
+        "2",
+        &[("MOCK_FAILURE", r#"{"kind":"auth"}"#)],
+    );
+    assert!(!ok && attempts == 1, "{stderr}");
+    assert!(stderr.contains("worker agent failed (auth)"), "{stderr}");
+
+    // 3. Two models, one out of allowance: the next leg rotates to the other model and the run
+    //    finishes its legs.
+    let (ok, stderr, attempts) = run(
+        "rotation",
+        &["limited-model", "healthy-model"],
+        "1",
+        &[
+            ("MOCK_FAILURE", usage_limit),
+            ("MOCK_FAIL_MODEL", "limited-model"),
+        ],
+    );
+    assert!(ok, "rotation to a healthy model must finish:\n{stderr}");
+    assert_eq!(attempts, 2, "{stderr}");
+    assert!(stderr.contains("retrying after 200ms [1/10]"), "{stderr}");
+
+    // 4. A rate limit is worth another attempt, after the provider's retry_after_ms.
+    let (ok, stderr, attempts) = run(
+        "rate-limit",
+        &["solo-model"],
+        "1",
+        &[
+            (
+                "MOCK_FAILURE",
+                r#"{"kind":"rate_limit","retry_after_ms":1200}"#,
+            ),
+            ("MOCK_FAIL_ONCE", "1"),
+        ],
+    );
+    assert!(
+        ok,
+        "a rate-limited first attempt must be retried:\n{stderr}"
+    );
+    assert_eq!(attempts, 2, "{stderr}");
+    assert!(
+        stderr.contains("worker agent failed (rate_limit, retry after 2s)")
+            && stderr.contains("retrying after 1200ms [1/10]"),
+        "{stderr}"
+    );
+
+    // 5. A failure with no typed cause keeps the old behavior: backoff and retry.
+    let (ok, stderr, attempts) = run(
+        "untyped",
+        &["solo-model"],
+        "1",
+        &[("MOCK_FAILURE", "{}"), ("MOCK_FAIL_ONCE", "1")],
+    );
+    assert!(ok && attempts == 2, "{stderr}");
+    assert!(stderr.contains("retrying after 200ms [1/10]"), "{stderr}");
+}
+
+#[test]
+fn referee_cadence_follows_the_context_window_nanocode_reports() {
+    let root = make_temp_dir("reported-window");
+    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let mock = root.join("mock_window_nc.py");
+    // The worker reaches 60K context after nine steps, then waits and records whether a referee
+    // check already ran. A +5% check is due mid-turn on a 1M window (50K) but not on a 4M one.
+    fs::write(
+        &mock,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+
+args = sys.argv[1:]
+os.chdir(args[args.index("-C") + 1])
+prompt = sys.stdin.read()
+state = pathlib.Path(os.environ["MOCK_STATE_DIR"])
+
+def emit(seq, kind, payload):
+    print(json.dumps({"protocol_version":1,"request_id":"rw","seq":seq,"type":kind,"payload":payload}), flush=True)
+
+emit(1, "input.accepted", {"session_id":"s-window","turn_id":"t1","item_id":"i1","kind":"prompt"})
+if "Recommend `\"decision\": \"RESET\"` ONLY when BOTH are clearly true" in prompt:
+    (state / "referee_called").write_text("1")
+    emit(2, "assistant.message", {"model_call_index": 1, "text": json.dumps({"plateau_score": 10, "decision": "CONTINUE", "reason": "still building"})})
+    emit(3, "run.completed", {"status": "completed", "cost_usd": 0.01})
+    sys.exit(0)
+if "--resume" in args:
+    emit(2, "run.completed", {"status": "completed", "cost_usd": 0.1})
+    sys.exit(0)
+seq = 2
+for step in range(9):
+    emit(seq, "tool.call", {"call_id": f"c{step}", "tool": "Bash", "arguments": {"command": f"python3 step.py {step}"}, "model_call_index": step + 1})
+    seq += 1
+started = {"call_index": 9, "model": "claude-opus-5-5"}
+if os.environ.get("MOCK_WINDOW"):
+    started["context_window"] = {"tokens": int(os.environ["MOCK_WINDOW"]), "auto_compact_token_limit": 3000000}
+emit(seq, "model.call.started", started)
+emit(seq + 1, "model.call.completed", {"call_index": 9, "model": "claude-opus-5-5", "usage": {"input_tokens": 60000, "output_tokens": 100, "cost": 0.5}})
+time.sleep(1.5)
+(state / "midturn").write_text("1" if (state / "referee_called").exists() else "0")
+emit(seq + 2, "run.completed", {"status": "completed", "cost_usd": 0.5})
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |label: &str, window: Option<&str>, extra: &[&str]| {
+        let case = root.join(label);
+        let repo = stage_sample_repo(&case);
+        let state = case.join("mock_state");
+        fs::create_dir_all(&state).unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock.to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        cmd.args([
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--legs",
+            "1",
+            "--yes",
+            "Minimize cycles",
+        ]);
+        cmd.env("MOCK_STATE_DIR", &state);
+        if let Some(window) = window {
+            cmd.env("MOCK_WINDOW", window);
+        }
+        let out = cmd.output().expect("run nanoclimb against window mock");
+        assert!(
+            out.status.success(),
+            "{label} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let read = |name: &str| fs::read_to_string(state.join(name)).unwrap_or_default();
+        (read("midturn"), read("referee_called"))
+    };
+
+    // No reported window: the local table's 1M for this model makes the check due mid-turn.
+    assert_eq!(run("table", None, &[]), ("1".to_owned(), "1".to_owned()));
+    // nanocode reports 4M: no check is due at 60K; the turn-boundary check still runs.
+    assert_eq!(
+        run("reported", Some("4000000"), &[]),
+        ("0".to_owned(), "1".to_owned())
+    );
+    // An explicit --context-window still wins over what nanocode reports.
+    assert_eq!(
+        run(
+            "override",
+            Some("4000000"),
+            &["--context-window", "1000000"]
+        ),
+        ("1".to_owned(), "1".to_owned())
+    );
+}

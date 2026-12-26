@@ -140,6 +140,14 @@ usage:
 
 ---
 
+## What NanoClimb Reads From `nanocode` Events
+
+NanoClimb parses `nanocode exec --json` events and prefers what `nanocode` reports over its own tables. Each field is optional, so older `nanocode` builds keep working through the fallbacks.
+
+- **Call charges** (`payload.billing` on `model.call.completed`): a `reported_by_provider` or `estimated_from_usage` amount is used as the call's cost, at the tier the call was actually served. Calls with `timing.replayed` add nothing. `unpriced`, `usage_not_reported`, an unknown status or a missing field fall back to NanoClimb's rate table, so a budget cap never sees a call with usage as free. A terminal `cost_usd` still replaces the call sum; calls marked `outside_turn_usage` are added to it.
+- **Context window** (`payload.context_window.tokens` on `model.call.started`): sets the `+5%` referee cadence and stall headroom. `--context-window` overrides it; the built-in model table is the fallback.
+- **Failure cause** (`payload.failure` on `run.failed`): a leg that fails before making progress is retried with backoff as before, except that a `usage_limit` or `auth` failure stops a single-model run at once with the cause and, when reported, the time until the limit resets. With several `--model` values the next leg rotates to another model. A provider `retry_after_ms` stretches the backoff, up to five minutes.
+
 ## `nanocode` Workspace Compatibility & Testing
 
 NanoClimb is written in `#![forbid(unsafe_code)]` Rust 2024 (`rust-version = "1.97"`, `clippy::pedantic`) and depends **only** on `serde` and `serde_json` (`default-features = false`). Moving this crate into `bin/nanoclimb` inside the [`nanocode`](https://github.com/nanocodexyz/nanocode) workspace requires only switching package metadata and `serde` / `serde_json` in `Cargo.toml` to `.workspace = true`.

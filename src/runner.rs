@@ -50,6 +50,8 @@ const MAX_SLOT_RETRY_STREAK: u32 = 10;
 const SLOT_RETRY_BACKOFF_MS: [u64; 10] = [
     200, 600, 1_500, 3_000, 6_000, 10_000, 15_000, 15_000, 15_000, 15_000,
 ];
+/// Longest a slot waits on a provider's `retry_after_ms` before trying a fresh leg anyway.
+const MAX_SLOT_RETRY_WAIT_MS: u64 = 300_000;
 const DRAIN_EXIT_CODE: i32 = 75;
 const WORKER_CONTINUATION_PROMPT: &str = "\
 This optimization session is still active with budget remaining—do not wrap up or summarize yet. \
@@ -437,16 +439,12 @@ fn run_worker_slot(
             Ok(()) => {
                 consecutive_failures = 0;
             }
-            Err(err @ Error::AgentFailed { .. })
-                if consecutive_failures < MAX_SLOT_RETRY_STREAK
-                    && !err
-                        .to_string()
-                        .contains(&format!("exited with Some({DRAIN_EXIT_CODE})")) =>
-            {
-                let delay_ms = SLOT_RETRY_BACKOFF_MS
-                    .get(usize::try_from(consecutive_failures).unwrap_or(0))
-                    .copied()
-                    .unwrap_or(1_500);
+            Err(err) => {
+                let Some(delay_ms) =
+                    slot_retry_delay_ms(&err, consecutive_failures, opts.models.len())
+                else {
+                    return Err(err);
+                };
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 {
                     let _lguard = log_lock
@@ -462,8 +460,42 @@ fn run_worker_slot(
                 }
                 thread::sleep(Duration::from_millis(delay_ms));
             }
-            Err(err) => return Err(err),
         }
+    }
+}
+
+/// How long a slot waits before it tries a fresh leg after `err`, or `None` when it must stop.
+///
+/// A leg that failed before making progress is retried with backoff, up to
+/// `MAX_SLOT_RETRY_STREAK` times in a row. When `nanocode` reports the cause, two cases differ:
+/// a login that is out of allowance or refused fails every fresh leg the same way, so a run with
+/// one model stops at once instead of burning the streak (with several models the next leg
+/// rotates to another, so the slot keeps going), and a provider's `retry_after_ms` stretches the
+/// backoff, capped at `MAX_SLOT_RETRY_WAIT_MS`.
+pub(crate) fn slot_retry_delay_ms(err: &Error, streak: u32, model_count: usize) -> Option<u64> {
+    if streak >= MAX_SLOT_RETRY_STREAK {
+        return None;
+    }
+    let backoff_ms = SLOT_RETRY_BACKOFF_MS
+        .get(usize::try_from(streak).unwrap_or(0))
+        .copied()
+        .unwrap_or(1_500);
+    let drained = || {
+        err.to_string()
+            .contains(&format!("exited with Some({DRAIN_EXIT_CODE})"))
+    };
+    match err {
+        Error::AgentFailed { .. } | Error::AgentTurnFailed { .. } if drained() => None,
+        Error::AgentFailed { .. } => Some(backoff_ms),
+        Error::AgentTurnFailed { failure, .. } if failure.blocks_login() && model_count <= 1 => {
+            None
+        }
+        Error::AgentTurnFailed { failure, .. } => Some(
+            backoff_ms
+                .max(failure.retry_after_ms.unwrap_or(0))
+                .min(MAX_SLOT_RETRY_WAIT_MS),
+        ),
+        _ => None,
     }
 }
 
@@ -1366,6 +1398,7 @@ fn execute_single_leg_turn(
         turn_time_offset_secs: 0.0,
         prior_steps: Vec::new(),
         last_observed_model: None,
+        last_context_window: None,
         peak_ctx: 0,
         last_check_ctx: 0,
         last_check_steps: 0,
@@ -1436,12 +1469,20 @@ fn execute_single_leg_turn(
             && outcome.telemetry.model_calls() == 0
             && outcome.telemetry.tool_calls() == 0
         {
-            return Err(Error::AgentFailed {
-                phase: "worker",
-                detail: format!(
-                    "nanocode exec exited with {:?}: {}",
-                    outcome.exit_code, outcome.stderr_tail
-                ),
+            let detail = format!(
+                "nanocode exec exited with {:?}: {}",
+                outcome.exit_code, outcome.stderr_tail
+            );
+            return Err(match outcome.telemetry.failure() {
+                Some(failure) => Error::AgentTurnFailed {
+                    phase: "worker",
+                    failure: failure.clone(),
+                    detail,
+                },
+                None => Error::AgentFailed {
+                    phase: "worker",
+                    detail,
+                },
             });
         }
 
@@ -1456,6 +1497,9 @@ fn execute_single_leg_turn(
             && let Some(obs) = outcome.telemetry.observed_model()
         {
             ref_state.last_observed_model = Some(obs.to_owned());
+        }
+        if let Some(window) = outcome.telemetry.context_window_tokens() {
+            ref_state.last_context_window = Some(window);
         }
         let base_offset = ref_state.turn_time_offset_secs;
         for step in outcome.telemetry.steps() {
@@ -1491,6 +1535,9 @@ fn execute_single_leg_turn(
             || outcome.telemetry.run_error().is_some()
             || outcome.exit_code.is_some_and(|code| code != 0)
         {
+            if let Some(failure) = outcome.telemetry.failure() {
+                log_leg_turn_failure(ctx, turns_executed, &failure.describe(), log_lock);
+            }
             break "turn_error_reset";
         }
 
@@ -1543,6 +1590,23 @@ fn execute_single_leg_turn(
         ref_state.checks,
         turns_executed.max(1),
     ))
+}
+
+fn log_leg_turn_failure(
+    ctx: &StagedLeg<'_>,
+    turns_executed: u32,
+    cause: &str,
+    log_lock: &Arc<Mutex<()>>,
+) {
+    let _guard = log_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stderr = std::io::stderr();
+    drop(writeln!(
+        stderr,
+        "nanoclimb: leg {:02} (island {:02}) turn {} failed ({cause}) -> ending leg",
+        ctx.leg_number, ctx.island_id, turns_executed,
+    ));
 }
 
 fn log_leg_resume(

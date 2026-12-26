@@ -153,6 +153,55 @@ pub struct StepDigest {
     pub duration_secs: Option<f64>,
 }
 
+/// Why `nanocode` says a turn failed, read from `payload.failure` on `run.failed`.
+///
+/// Producers that predate typed failures omit the field, so a failed turn can have no
+/// `TurnFailure` at all. `kind` is kept as the wire string: a kind this build does not know is
+/// still worth logging.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TurnFailure {
+    pub kind: String,
+    pub provider_retryable: Option<bool>,
+    pub retry_after_ms: Option<u64>,
+    pub limit_resets_after_ms: Option<u64>,
+}
+
+impl TurnFailure {
+    fn from_payload(payload: &Value) -> Option<Self> {
+        let failure = payload.get("failure")?;
+        let kind = failure.get("kind").and_then(Value::as_str)?;
+        Some(Self {
+            kind: kind.to_owned(),
+            provider_retryable: failure.get("provider_retryable").and_then(Value::as_bool),
+            retry_after_ms: failure.get("retry_after_ms").and_then(Value::as_u64),
+            limit_resets_after_ms: failure.get("limit_resets_after_ms").and_then(Value::as_u64),
+        })
+    }
+
+    /// True when the login itself cannot run another turn: its allowance is used up or its
+    /// credentials were refused. A clean leg on the same login fails the same way.
+    pub fn blocks_login(&self) -> bool {
+        matches!(self.kind.as_str(), "usage_limit" | "auth")
+    }
+
+    /// One-line description for logs and errors, e.g. `usage_limit, resets in 4h 0m`.
+    pub fn describe(&self) -> String {
+        let resets = self.limit_resets_after_ms.map_or_else(String::new, |ms| {
+            let minutes = ms.div_ceil(60_000);
+            format!(", resets in {}h {}m", minutes / 60, minutes % 60)
+        });
+        let retry = self.retry_after_ms.map_or_else(String::new, |ms| {
+            format!(", retry after {}s", ms.div_ceil(1_000))
+        });
+        let veto = if self.provider_retryable == Some(false) {
+            ", provider says do not retry"
+        } else {
+            ""
+        };
+        format!("{}{resets}{retry}{veto}", self.kind)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TokenRates {
     input: u64,
@@ -181,8 +230,11 @@ pub struct TurnTelemetry {
     observed_model: Option<String>,
     last_cache_ttl_1h: bool,
     estimated_calls_cost: NanoUsd,
+    outside_turn_cost: NanoUsd,
     reported_turn_cost: Option<NanoUsd>,
     live_context_tokens: u64,
+    context_window_tokens: Option<u64>,
+    failure: Option<TurnFailure>,
     model_calls: u32,
     tool_calls: u32,
     assistant_text: String,
@@ -207,8 +259,11 @@ impl TurnTelemetry {
             observed_model: None,
             last_cache_ttl_1h: false,
             estimated_calls_cost: NanoUsd::ZERO,
+            outside_turn_cost: NanoUsd::ZERO,
             reported_turn_cost: None,
             live_context_tokens: 0,
+            context_window_tokens: None,
+            failure: None,
             model_calls: 0,
             tool_calls: 0,
             assistant_text: String::new(),
@@ -229,15 +284,28 @@ impl TurnTelemetry {
         self.observed_model.as_deref()
     }
 
+    /// The turn's spend: the terminal price when `nanocode` reported one, else the sum of its
+    /// calls. Calls marked `outside_turn_usage` are not part of the terminal price, so they are
+    /// added to it; the call sum already holds them.
     pub const fn cost(&self) -> NanoUsd {
         match self.reported_turn_cost {
-            Some(reported) => reported,
+            Some(reported) => reported.saturating_add(self.outside_turn_cost),
             None => self.estimated_calls_cost,
         }
     }
 
     pub const fn live_context_tokens(&self) -> u64 {
         self.live_context_tokens
+    }
+
+    /// The context window `nanocode` reported on the latest `model.call.started`, if any.
+    pub const fn context_window_tokens(&self) -> Option<u64> {
+        self.context_window_tokens
+    }
+
+    /// The typed cause of a `run.failed`, when the producer reports one.
+    pub const fn failure(&self) -> Option<&TurnFailure> {
+        self.failure.as_ref()
     }
 
     pub const fn model_calls(&self) -> u32 {
@@ -360,6 +428,14 @@ impl TurnTelemetry {
                 self.flush_inflight_tool_spans();
                 self.last_cache_ttl_1h =
                     payload.get("cache_ttl").and_then(Value::as_str) == Some("1h");
+                if let Some(tokens) = payload
+                    .get("context_window")
+                    .and_then(|window| window.get("tokens"))
+                    .and_then(Value::as_u64)
+                    .filter(|tokens| *tokens > 0)
+                {
+                    self.context_window_tokens = Some(tokens);
+                }
             }
             "model.call.completed" => {
                 self.flush_inflight_tool_spans();
@@ -388,8 +464,11 @@ impl TurnTelemetry {
                 if ctx_tokens > 0 {
                     self.live_context_tokens = ctx_tokens;
                 }
-                let step_cost = estimate_model_call_cost(payload, self.last_cache_ttl_1h);
+                let step_cost = model_call_cost(payload, self.last_cache_ttl_1h);
                 self.estimated_calls_cost = self.estimated_calls_cost.saturating_add(step_cost);
+                if payload.get("outside_turn_usage") == Some(&Value::Bool(true)) {
+                    self.outside_turn_cost = self.outside_turn_cost.saturating_add(step_cost);
+                }
             }
             "run.error" => {
                 if payload.get("observational") != Some(&Value::Bool(true)) {
@@ -597,6 +676,9 @@ impl TurnTelemetry {
         {
             self.reported_turn_cost = Some(cost);
         }
+        if kind == "run.failed" {
+            self.failure = TurnFailure::from_payload(payload);
+        }
     }
 }
 
@@ -779,6 +861,35 @@ fn extract_live_context_tokens(payload: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     input_total.max(cached.saturating_add(cache_write))
+}
+
+/// The charge for one `model.call.completed`.
+///
+/// `nanocode` prices the call itself in `payload.billing` when it can, with the tier it was
+/// actually served at; that amount wins over the local rate table. A replayed call was charged
+/// when it first ran, so it adds nothing. Everything else (older producers, `unpriced`,
+/// `usage_not_reported`, a status this build does not know) falls back to the local estimate so
+/// a budget cap never sees a call with usage as free.
+fn model_call_cost(payload: &Value, one_hour_cache: bool) -> NanoUsd {
+    let replayed = payload
+        .get("timing")
+        .and_then(|timing| timing.get("replayed"))
+        == Some(&Value::Bool(true));
+    if replayed {
+        return NanoUsd::ZERO;
+    }
+    billed_call_cost(payload).unwrap_or_else(|| estimate_model_call_cost(payload, one_hour_cache))
+}
+
+fn billed_call_cost(payload: &Value) -> Option<NanoUsd> {
+    let billing = payload.get("billing")?;
+    match billing.get("cost_status").and_then(Value::as_str)? {
+        "reported_by_provider" | "estimated_from_usage" => billing
+            .get("cost_nano_usd")
+            .and_then(Value::as_u64)
+            .map(NanoUsd::from_nano),
+        _ => None,
+    }
 }
 
 fn estimate_model_call_cost(payload: &Value, one_hour_cache: bool) -> NanoUsd {

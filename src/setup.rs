@@ -197,7 +197,16 @@ fn finalize_setup_artifacts(
     turn: &crate::agent::AgentTurnOutcome,
 ) -> Result<Plan> {
     let raw = read_raw_setup(setup_work, turn.telemetry.assistant_text()).map_err(|err| {
-        if let Some(run_err) = turn.telemetry.run_error() {
+        if let Some(failure) = turn.telemetry.failure() {
+            Error::AgentTurnFailed {
+                phase: "setup",
+                failure: failure.clone(),
+                detail: format!(
+                    "{} ({err})",
+                    turn.telemetry.run_error().unwrap_or(&turn.stderr_tail)
+                ),
+            }
+        } else if let Some(run_err) = turn.telemetry.run_error() {
             Error::AgentFailed {
                 phase: "setup",
                 detail: format!("{run_err} ({err})"),
