@@ -72,7 +72,8 @@ pub(crate) struct LiveRefereeState<'a> {
 
 pub(crate) struct LivePoolBudget {
     state_dir: PathBuf,
-    committed_nano: AtomicU64,
+    // Hold across both the slot scan and the transfer of a slot into committed spend.
+    committed_nano: Mutex<u64>,
     slot_inflight_nano: Vec<AtomicU64>,
     cap_nano: AtomicU64,
 }
@@ -90,7 +91,7 @@ impl LivePoolBudget {
         }
         Self {
             state_dir,
-            committed_nano: AtomicU64::new(initial_committed.nano()),
+            committed_nano: Mutex::new(initial_committed.nano()),
             slot_inflight_nano,
             cap_nano: AtomicU64::new(initial_cap.map_or(u64::MAX, NanoUsd::nano)),
         }
@@ -106,7 +107,10 @@ impl LivePoolBudget {
     }
 
     pub(crate) fn committed_nano(&self) -> u64 {
-        self.committed_nano.load(Ordering::Acquire)
+        *self
+            .committed_nano
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn set_slot_inflight(&self, slot_idx: usize, nano: u64) {
@@ -131,14 +135,16 @@ impl LivePoolBudget {
     }
 
     pub(crate) fn total_live_nano(&self) -> u64 {
+        let committed = self
+            .committed_nano
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let inflight = self
             .slot_inflight_nano
             .iter()
             .map(|cell| cell.load(Ordering::Acquire))
             .fold(0_u64, u64::saturating_add);
-        self.committed_nano
-            .load(Ordering::Acquire)
-            .saturating_add(inflight)
+        committed.saturating_add(inflight)
     }
 
     pub(crate) fn clear_slot(&self, slot_idx: usize) {
@@ -146,9 +152,12 @@ impl LivePoolBudget {
     }
 
     pub(crate) fn commit_slot(&self, slot_idx: usize, new_total_committed: NanoUsd) {
+        let mut committed = self
+            .committed_nano
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.set_slot_inflight(slot_idx, 0);
-        self.committed_nano
-            .store(new_total_committed.nano(), Ordering::Release);
+        *committed = new_total_committed.nano();
     }
 
     pub(crate) fn refresh_and_exceeded(&self) -> bool {
