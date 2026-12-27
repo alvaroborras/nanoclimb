@@ -488,8 +488,7 @@ pub(crate) fn overlay_keep_files(
     Ok(())
 }
 
-/// Computes a structural FNV-1a fingerprint of `keep` files after collapsing whitespace so
-/// trivial formatting edits do not masquerade as distinct architectural lineages.
+/// Fingerprint the original bytes, including indentation and whitespace in literals.
 pub(crate) fn hash_keep_files(root: &Path, keep: &[String]) -> Result<u64> {
     let mut hash = FNV_OFFSET_BASIS;
     for raw in keep {
@@ -500,19 +499,9 @@ pub(crate) fn hash_keep_files(root: &Path, keep: &[String]) -> Result<u64> {
         }
         let bytes =
             fs::read(root.join(&rel)).map_err(|err| Error::io("hash keep file", &rel, err))?;
-        let mut prev_ws = false;
         for byte in bytes {
-            if byte.is_ascii_whitespace() {
-                if !prev_ws {
-                    hash ^= u64::from(b' ');
-                    hash = hash.wrapping_mul(FNV_PRIME);
-                    prev_ws = true;
-                }
-            } else {
-                prev_ws = false;
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(FNV_PRIME);
-            }
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
     Ok(hash)

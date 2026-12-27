@@ -154,7 +154,9 @@ fn run_eval_command(
     let stdout_handle = spawn_pipe_reader(child.stdout.take());
     let stderr_handle = spawn_pipe_reader(child.stderr.take());
     let deadline = Duration::from_secs(timeout_secs);
-    let status = wait_with_deadline(&mut child, started, deadline)?;
+    let status = wait_with_deadline(&mut child, started, deadline, || {
+        stdout_handle.is_finished() && stderr_handle.is_finished()
+    })?;
     let stdout = join_pipe_reader(stdout_handle);
     let stderr = join_pipe_reader(stderr_handle);
     let combined = combine_output(&stdout, &stderr);
@@ -187,16 +189,21 @@ fn wait_with_deadline(
     child: &mut Child,
     started: Instant,
     deadline: Duration,
+    output_drained: impl Fn() -> bool,
 ) -> Result<Option<std::process::ExitStatus>> {
     loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|err| Error::io("poll evaluator process", Path::new("sh"), err))?
+        // Keep the leader's PID reserved until we no longer need to signal its group.
+        if output_drained()
+            && let Some(status) = child
+                .try_wait()
+                .map_err(|err| Error::io("poll evaluator process", Path::new("sh"), err))?
         {
             return Ok(Some(status));
         }
         if started.elapsed() >= deadline {
-            terminate_process_group(child);
+            // The shell can exit while descendants still hold either pipe open.
+            // Keep the deadline in force through EOF and escalate for the group.
+            terminate_group_until(child, output_drained);
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
@@ -217,7 +224,13 @@ fn spawn_pipe_reader(
 }
 
 fn join_pipe_reader(handle: thread::JoinHandle<String>) -> String {
-    handle.join().unwrap_or_default()
+    // A descendant outside the process group can survive even SIGKILL to the
+    // group. Never block the timeout path waiting for its copy of the pipe.
+    if handle.is_finished() {
+        handle.join().unwrap_or_default()
+    } else {
+        String::new()
+    }
 }
 
 fn combine_output(stdout: &str, stderr: &str) -> String {
@@ -307,6 +320,10 @@ pub(crate) fn configure_process_group(command: &mut Command) {
 pub(crate) fn configure_process_group(_command: &mut Command) {}
 
 pub(crate) fn terminate_process_group(child: &mut Child) {
+    terminate_group_until(child, || true);
+}
+
+fn terminate_group_until(child: &mut Child, output_drained: impl Fn() -> bool) {
     #[cfg(unix)]
     {
         let pid = child.id();
@@ -321,7 +338,7 @@ pub(crate) fn terminate_process_group(child: &mut Child) {
         );
         let grace_start = Instant::now();
         while grace_start.elapsed() < Duration::from_millis(KILL_GRACE_MS) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if output_drained() && matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
             thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));

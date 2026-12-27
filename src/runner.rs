@@ -159,11 +159,19 @@ struct LegAssignment {
     target_leg_index: u32,
     slot_wave_1based: u32,
     starting_score: f64,
-    seed_dir: PathBuf,
+    seed: SeedSnapshot,
     score_history_for_hint: Vec<f64>,
     consecutive_stalls: u32,
     plateau_threshold: u8,
     reserved_cap: NanoUsd,
+}
+
+struct SeedSnapshot(PathBuf);
+
+impl Drop for SeedSnapshot {
+    fn drop(&mut self) {
+        drop(remove_tree_force(&self.0));
+    }
 }
 
 struct StagedLeg<'a> {
@@ -604,12 +612,15 @@ fn acquire_next_leg(
         }
 
         let leg_number = guard.next_leg_number;
+        // Promotions take this same lock. Capture the files and score together
+        // before publishing the assignment or running a potentially slow hint.
+        let assignment =
+            build_slot_assignment(slot_idx, leg_number, reserved_cap, opts, &guard, &plan.keep)?;
         guard.next_leg_number = guard.next_leg_number.saturating_add(1);
         guard.legs_launched = guard.legs_launched.saturating_add(1);
         guard.inflight_workers = guard.inflight_workers.saturating_add(1);
         guard.active_legs.push((leg_number, slot_idx));
 
-        let assignment = build_slot_assignment(slot_idx, leg_number, reserved_cap, opts, &guard);
         return Ok(Some(assignment));
     }
 }
@@ -760,18 +771,28 @@ fn build_slot_assignment(
     reserved_cap: NanoUsd,
     opts: &RunOptions<'_>,
     pool: &SharedPool,
-) -> LegAssignment {
-    let global_best_dir = opts.state_dir.join("best");
+    keep: &[String],
+) -> Result<LegAssignment> {
     let global_score = pool.state.incumbent_score;
     let island_id = pool.state.islands[slot_idx].island;
-    let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
+    let source = match opts.swarm_mode {
+        SwarmMode::Greedy => opts.state_dir.join("best"),
+        SwarmMode::Isolated => island_dir(opts.state_dir, island_id).join("best"),
+    };
+    let path = opts
+        .state_dir
+        .join("scratch")
+        .join(format!("seed-{leg_number:04}"));
+    remove_tree_force(&path)?;
+    let seed = SeedSnapshot(path);
+    overlay_keep_files(&source, &seed.0, keep)?;
     let threshold = if opts.referee_enabled {
         opts.base_plateau_threshold
     } else {
         101
     };
 
-    match opts.swarm_mode {
+    Ok(match opts.swarm_mode {
         SwarmMode::Greedy => {
             let slot_legs_done = pool.state.islands[slot_idx].legs_completed;
             let target_leg_idx = if slot_legs_done == 0
@@ -807,7 +828,7 @@ fn build_slot_assignment(
                 target_leg_index: target_leg_idx,
                 slot_wave_1based: slot_legs_done.saturating_add(1),
                 starting_score: global_score,
-                seed_dir: global_best_dir,
+                seed,
                 score_history_for_hint: global_hist,
                 consecutive_stalls: wave_stalls,
                 plateau_threshold: threshold,
@@ -822,14 +843,14 @@ fn build_slot_assignment(
                 target_leg_index: isl.legs_completed,
                 slot_wave_1based: isl.legs_completed.saturating_add(1),
                 starting_score: isl.best_score,
-                seed_dir: isl_best_dir,
+                seed,
                 score_history_for_hint: dedup_consecutive_scores(&isl.score_history),
                 consecutive_stalls: isl.consecutive_stalls,
                 plateau_threshold: threshold,
                 reserved_cap,
             }
         }
-    }
+    })
 }
 
 fn dedup_consecutive_scores(scores: &[f64]) -> Vec<f64> {
@@ -865,7 +886,6 @@ fn execute_assigned_leg(
 ) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
-    let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep).ok();
 
     let (hint_tier, target_hint, hint_cost) =
         match plan.select_target(assignment.target_leg_index, assignment.starting_score) {
@@ -960,7 +980,7 @@ fn execute_assigned_leg(
         plan,
         &staged.eval_checkpoint_dir,
         &staged.leg_root,
-        seed_hash,
+        &assignment.seed.0,
         assignment.leg_number,
     );
     drop(remove_tree_force(&staged.leg_root));
@@ -1288,7 +1308,7 @@ fn stage_clean_leg<'a>(
     let work_dir = leg_root.join("work");
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
-    overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
+    overlay_keep_files(&assignment.seed.0, &work_dir, &plan.keep)?;
     let isolated_home = stage_isolated_agent_home(&home_root)?;
 
     let spec = WorkerEvalSpec {
@@ -1581,12 +1601,23 @@ fn read_leg_checkpoint_score(checkpoint_root: &Path) -> Option<f64> {
         .map(|saved| saved.score)
 }
 
+// Only skip verification on proven equality. A read failure is not a match.
+fn same_keep_files(left: &Path, right: &Path, keep: &[String]) -> bool {
+    keep.iter().all(|raw| {
+        let Ok(rel) = crate::workspace::validate_keep_path(raw) else {
+            return false;
+        };
+        matches!((fs::read(left.join(&rel)), fs::read(right.join(&rel))),
+            (Ok(a), Ok(b)) if a == b)
+    })
+}
+
 fn harvest_leg_candidates(
     state_dir: &Path,
     plan: &Plan,
     eval_checkpoint_dir: &Path,
     leg_root: &Path,
-    seed_hash: Option<u64>,
+    seed_dir: &Path,
     leg_number: u32,
 ) -> Option<(f64, PathBuf, u64)> {
     let base_dir = state_dir.join("base");
@@ -1600,11 +1631,10 @@ fn harvest_leg_candidates(
     }
     let work_dir = leg_root.join("work");
     if work_dir.is_dir() {
-        let work_hash = hash_keep_files(&work_dir, &plan.keep).ok();
-        let same_as_seed = seed_hash.is_some() && work_hash == seed_hash;
+        let same_as_seed = same_keep_files(&work_dir, seed_dir, &plan.keep);
         let same_as_checkpoint = sources
             .first()
-            .is_some_and(|first| hash_keep_files(first, &plan.keep).ok() == work_hash);
+            .is_some_and(|first| same_keep_files(&work_dir, first, &plan.keep));
         if !same_as_seed && !same_as_checkpoint {
             sources.push(work_dir);
         }
