@@ -37,6 +37,9 @@ const MIN_NEW_LEG_NANO: u64 = 3_500_000_000; // $3.50 cap on minimum remaining b
 const ABS_MIN_NEW_LEG_NANO: u64 = 250_000_000; // $0.25 floor for low-cost models (e.g. gpt-6-sol / luna)
 
 const fn effective_min_new_leg_nano(per_leg_cap: NanoUsd) -> u64 {
+    if per_leg_cap.nano() < ABS_MIN_NEW_LEG_NANO {
+        return per_leg_cap.nano();
+    }
     let fifth = per_leg_cap.nano() / 5;
     if fifth > MIN_NEW_LEG_NANO {
         MIN_NEW_LEG_NANO
@@ -275,8 +278,13 @@ pub(crate) fn run_research_loop(
             }));
         }
         for handle in handles {
-            if let Ok(Err(err)) = handle.join() {
-                worker_errors.push(err);
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => worker_errors.push(err),
+                Err(_) => worker_errors.push(Error::AgentFailed {
+                    phase: "worker",
+                    detail: "worker thread panicked".to_owned(),
+                }),
             }
         }
     });
@@ -1734,4 +1742,15 @@ pub(crate) fn unit_pad(unit: &str) -> String {
 
 pub(crate) const fn default_base_threshold() -> u8 {
     DEFAULT_BASE_PLATEAU_THRESHOLD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_grant_never_exceeds_a_small_leg_cap() {
+        let cap = NanoUsd::from_nano(100_000_000);
+        assert_eq!(effective_min_new_leg_nano(cap), cap.nano());
+    }
 }
