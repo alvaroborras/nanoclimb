@@ -29,7 +29,7 @@ use crate::{
     setup::load_plan,
     workspace::{
         IsolatedAgentHome, copy_clean_tree, hash_keep_files, overlay_keep_files, remove_tree_force,
-        stage_isolated_agent_home, write_json_atomic,
+        same_keep_files, stage_isolated_agent_home, write_json_atomic,
     },
 };
 
@@ -218,6 +218,20 @@ pub(crate) fn run_research_loop(
 ) -> Result<()> {
     assert!(opts.workers >= 1);
 
+    if opts.apply_to_workspace {
+        let state_path = fs::canonicalize(opts.state_dir)
+            .map_err(|err| Error::io("resolve state directory", opts.state_dir, err))?;
+        for raw in &plan.keep {
+            let path = opts
+                .workspace
+                .join(crate::workspace::validate_keep_path(raw)?);
+            if state_path.starts_with(fs::canonicalize(&path).unwrap_or(path)) {
+                return Err(Error::PlanInvalid(format!(
+                    "keep path contains state directory: {raw}"
+                )));
+            }
+        }
+    }
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
 
@@ -1609,17 +1623,6 @@ fn read_leg_checkpoint_score(checkpoint_root: &Path) -> Option<f64> {
         .map(|saved| saved.score)
 }
 
-// Only skip verification on proven equality. A read failure is not a match.
-fn same_keep_files(left: &Path, right: &Path, keep: &[String]) -> bool {
-    keep.iter().all(|raw| {
-        let Ok(rel) = crate::workspace::validate_keep_path(raw) else {
-            return false;
-        };
-        matches!((fs::read(left.join(&rel)), fs::read(right.join(&rel))),
-            (Ok(a), Ok(b)) if a == b)
-    })
-}
-
 fn harvest_leg_candidates(
     state_dir: &Path,
     plan: &Plan,
@@ -1715,7 +1718,7 @@ fn build_worker_prompt(plan: &Plan, starting_score: f64, target: Option<f64>) ->
 
     format!(
         "Task: {}\n\n\
-         Submission file(s): `{files}` (current verified score: {start_str}{unit}).\n\n\
+         Submission paths: `{files}` (current verified score: {start_str}{unit}).\n\n\
          {target_block}\n\n\
          Rules:\n\
          - Run `nanoclimb-eval` (or `nanoclimb-eval path/to/candidate`) in your shell at any time to validate \

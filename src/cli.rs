@@ -72,7 +72,7 @@ options:
       --nc-arg ARG                 extra flag forwarded to nanocode exec (repeatable)
       --workers N                  parallel worker slots (default: 1; >1 runs asynchronous greedy swarm)
       --swarm-mode MODE            swarm topology: greedy (default, shared global best) or isolated (independent chains)
-      --seed-dir DIR               verify and initialize slot lineages from directory containing keep file(s) (repeatable)
+      --seed-dir DIR               verify and initialize slot lineages from directory containing keep paths (repeatable)
       --budget-usd USD             total USD cap across all legs (saved to plan.json; hot-editable mid-run without restart)
       --leg-usd USD                per-leg outer safety USD ceiling (default: 45; referee resets earlier on plateau)
       --legs N                     optional cap on number of legs to launch
@@ -80,7 +80,7 @@ options:
       --referee-interval-secs SECS max wall-clock seconds between referee checks on quiet sleep loops (default: 720; 0=off)
       --context-window TOKENS      override model context window for +5% referee check cadence
       --no-referee                 disable live Two-Gate referee checks (run fixed --leg-usd legs)
-      --keep PATH                  fix submission file path (repeatable; skips Setup Agent when combined with --eval & --min/--max)
+      --keep PATH                  fix submission file or directory (repeatable; skips Setup Agent when combined with --eval & --min/--max)
       --eval CMD                   fix read-only evaluator command
       --direction DIR              fix minimize or maximize (also --min or --max)
       --unit NAME                  metric unit label (e.g., cycles, avgEdge)

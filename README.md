@@ -22,15 +22,15 @@ Across `1,700+` autonomous coding-agent sessions (`100B+` context tokens, `$46.5
 ```text
 Host State (.nanoclimb/ — strictly outside worker leg_root)
 ├── base/                 Immutable clean snapshot of repository at `init`
-├── best/                 Global-best verified submission (`--keep` files only)
-├── plan.json             Goal, keep files, eval command, direction, hot-editable `total_budget_usd`
+├── best/                 Global-best verified submission (`--keep` paths only)
+├── plan.json             Goal, keep paths, eval command, direction, hot-editable `total_budget_usd`
 ├── state.json            Incumbent score, per-slot lineages, completed leg telemetry
 ├── history.jsonl         Append-only completed leg records + referee check verdicts
 ├── eval_events.jsonl     Durable timestamped evaluation & live pool-spend stream
 └── scratch/
     ├── host-leg-XXXX/    Host-only checkpoints, `eval_events.jsonl`, `referee_events.jsonl`
     └── leg-XXXX/         Worker sandbox root (wiped completely on every reset)
-        ├── work/         Clean repo copy + current seed `keep` file(s) (no .git/.claude/ledgers)
+        ├── work/         Clean repo copy + current seed `keep` paths (no .git/.claude/ledgers)
         ├── bin/          Read-only `nanoclimb-eval` IPC shim (no eval_command or host paths)
         └── agent_home/   Disposable `NANOCODE_HOME`, `TMPDIR`, and `0444` refresh-stripped creds
 ```
@@ -133,7 +133,7 @@ usage:
 | `--legs N` | `5 * workers` (if no `--budget-usd`) | Optional cap on total legs launched |
 | `--plateau-threshold N` | `80` | Two-Gate referee confidence bar (`0..100`) required alongside `"RESET"` |
 | `--referee-interval-secs S` | `720` | Max quiet wall-clock seconds between referee checks (`0` disables wall-clock fallback) |
-| `--keep PATH` | Setup Agent | Relative submission file path preserved across resets (repeatable) |
+| `--keep PATH` | Setup Agent | Relative file or directory preserved across resets (repeatable). Use `--keep solver.py --keep data/` to include the full data tree, including additions and deletions. Normal workspace exclusions apply. |
 | `--eval CMD` | Setup Agent | Read-only evaluator command (must exit `0` and print `NANOCLIMB_SCORE=<num>`, `SCORE: <num>`, JSON `{"score": <num>}`, or a trailing finite number) |
 | `--min` / `--max` | Setup Agent | Optimization direction (`--direction minimize\|maximize`) |
 | `--unit NAME` | `""` | Metric unit label for prompts and telemetry (e.g. `cycles`, `avgEdge`) |

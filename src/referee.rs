@@ -219,7 +219,7 @@ pub fn build_two_gate_referee_prompt(
         format!(" {}", plan.unit.trim())
     };
     let task_summary = format!(
-        "{} (submission file(s): {}; metric direction: {}{unit}; baseline: {}).",
+        "{} (submission paths: {}; metric direction: {}{unit}; baseline: {}).",
         plan.goal,
         plan.keep.join(", "),
         plan.direction.as_str(),

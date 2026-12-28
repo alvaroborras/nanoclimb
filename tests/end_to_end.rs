@@ -2217,6 +2217,87 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
 #[test]
 #[cfg(unix)]
+fn keep_directory_mirrors_nested_changes_through_checkpoint_and_promotion() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = make_temp_dir("keep-dir");
+    let repo = stage_sample_repo(&root);
+    fs::create_dir_all(repo.join("data/nested")).unwrap();
+    fs::create_dir_all(repo.join("data/.git")).unwrap();
+    fs::write(repo.join("data/.git/HEAD"), "excluded").unwrap();
+    fs::write(repo.join("data/nested/score"), "1000").unwrap();
+    fs::write(repo.join("data/old"), "obsolete").unwrap();
+    let worker = root.join("worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+while [ "$1" != "-C" ]; do shift; done
+cd "$2"
+cat >/dev/null
+rm data/old
+mkdir -p data/new/empty
+echo 150 > data/nested/score
+echo hello > data/new/.hidden
+nanoclimb-eval >/dev/null
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            worker.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--keep",
+            "data/",
+            "--eval",
+            r#"test -f solver.py && test ! -e data/.git || exit 1
+if test -f data/new/.hidden; then
+    test ! -e data/old && test -d data/new/empty || exit 1
+fi
+echo "SCORE: $(cat data/nested/score)""#,
+            "--min",
+            "--legs",
+            "1",
+            "--no-referee",
+            "--yes",
+            "Minimize score",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(150.0)
+    );
+    let best = repo.join(".nanoclimb/best");
+    for dir in [&repo, &best] {
+        assert!(dir.join("solver.py").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.join("data/nested/score")).unwrap(),
+            "150\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("data/new/.hidden")).unwrap(),
+            "hello\n"
+        );
+        assert!(dir.join("data/new/empty").is_dir());
+        assert!(!dir.join("data/old").exists());
+    }
+    assert!(repo.join("data/.git/HEAD").exists());
+    assert!(!best.join("data/.git").exists());
+    remove_tree_force(&root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
 fn rejects_nanocode_without_event_stream_before_starting_workers() {
     use std::os::unix::fs::PermissionsExt as _;
     let root = make_temp_dir("missing-json-events");

@@ -40,7 +40,7 @@ enum EntryKind {
     Symlink(PathBuf),
 }
 
-/// Validates that `raw` is a clean relative submission file path outside excluded metadata dirs.
+/// Validates that `raw` is a clean relative submission path outside excluded metadata dirs.
 ///
 /// # Errors
 ///
@@ -49,14 +49,12 @@ enum EntryKind {
 pub fn validate_keep_path(raw: &str) -> Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Error::PlanInvalid(
-            "keep file path must not be empty".to_owned(),
-        ));
+        return Err(Error::PlanInvalid("keep path must not be empty".to_owned()));
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
         return Err(Error::PlanInvalid(format!(
-            "keep file path must be relative: {trimmed}"
+            "keep path must be relative: {trimmed}"
         )));
     }
     let mut normalized = PathBuf::new();
@@ -67,21 +65,21 @@ pub fn validate_keep_path(raw: &str) -> Result<PathBuf> {
                 let text = part.to_string_lossy();
                 if normalized.as_os_str().is_empty() && ALWAYS_EXCLUDED.contains(&text.as_ref()) {
                     return Err(Error::PlanInvalid(format!(
-                        "keep file path cannot live under {text}: {trimmed}"
+                        "keep path cannot live under {text}: {trimmed}"
                     )));
                 }
                 normalized.push(part);
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(Error::PlanInvalid(format!(
-                    "keep file path must not traverse upward: {trimmed}"
+                    "keep path must not traverse upward: {trimmed}"
                 )));
             }
         }
     }
     if normalized.as_os_str().is_empty() {
         return Err(Error::PlanInvalid(format!(
-            "keep file path resolves to root: {trimmed}"
+            "keep path resolves to root: {trimmed}"
         )));
     }
     Ok(normalized)
@@ -456,52 +454,136 @@ fn create_symlink(_target: &Path, to: &Path) -> Result<()> {
     })
 }
 
+// Use the same ordered set of paths for staging, fingerprinting and exact comparisons.
+fn keep_entries(root: &Path, keep: &[String]) -> Result<BTreeMap<PathBuf, EntryKind>> {
+    let mut entries = BTreeMap::new();
+    for raw in keep {
+        let rel = validate_keep_path(raw)?;
+        check_parents(root, &rel)?;
+        let path = root.join(&rel);
+        // Preserve the existing behavior for explicitly named files, including file links.
+        // Never traverse a symlink as a directory.
+        let meta =
+            fs::metadata(&path).map_err(|err| Error::io("inspect submission path", &path, err))?;
+        if meta.is_file() {
+            entries.insert(rel, EntryKind::File(meta.permissions()));
+        } else if meta.is_dir() && !path.is_symlink() {
+            for (child, entry) in scan_clean_entries(&path, None)? {
+                entries.insert(rel.join(child), entry);
+            }
+            entries.insert(rel, EntryKind::Directory(meta.permissions()));
+        } else {
+            return Err(Error::PlanInvalid(format!(
+                "expected a regular file or directory: {raw}"
+            )));
+        }
+    }
+    Ok(entries)
+}
+
+fn check_parents(root: &Path, rel: &Path) -> Result<()> {
+    for parent in rel
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if root.join(parent).is_symlink() {
+            return Err(Error::PlanInvalid(format!(
+                "submission path crosses a symlink: {}",
+                rel.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn overlay_keep_files(
     source_root: &Path,
     dest_root: &Path,
     keep: &[String],
 ) -> Result<()> {
-    assert_ne!(keep.len(), 0);
+    let entries = keep_entries(source_root, keep)?;
+    // Mirror deletions too, without removing excluded metadata from the user's workspace.
     for raw in keep {
         let rel = validate_keep_path(raw)?;
-        let src = source_root.join(&rel);
-        let meta =
-            fs::metadata(&src).map_err(|err| Error::io("missing submission file", &src, err))?;
-        if !meta.is_file() {
+        check_parents(dest_root, &rel)?;
+        let dst = dest_root.join(&rel);
+        if !fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if !matches!(entries[&rel], EntryKind::Directory(_)) {
             return Err(Error::PlanInvalid(format!(
-                "submission path must be a regular file: {}",
-                rel.display()
+                "cannot replace kept directory with a file: {raw}"
             )));
         }
+        for (child, kind) in scan_clean_entries(&dst, None)?.into_iter().rev() {
+            let key = rel.join(&child);
+            if entries.get(&key).is_some_and(|new| {
+                matches!(new, EntryKind::Directory(_)) == matches!(kind, EntryKind::Directory(_))
+            }) {
+                continue;
+            }
+            let path = dst.join(child);
+            if matches!(kind, EntryKind::Directory(_)) {
+                if let Err(err) = fs::remove_dir(&path)
+                    && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+                {
+                    return Err(Error::io("remove stale directory", &path, err));
+                }
+            } else {
+                remove_tree_force(&path)?;
+            }
+        }
+    }
+    for (rel, kind) in entries {
         let dst = dest_root.join(&rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| Error::io("create submission parent dir", parent, err))?;
+        if dst.is_symlink() || matches!(kind, EntryKind::Symlink(_)) && dst.is_file() {
+            fs::remove_file(&dst).map_err(|err| Error::io("remove replaced entry", &dst, err))?;
         }
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
-            fs::remove_file(&dst)
-                .map_err(|err| Error::io("remove destination symlink", &dst, err))?;
+        if matches!(kind, EntryKind::File(_)) {
+            make_writable_if_exists(&dst);
         }
-        make_writable_if_exists(&dst);
-        fs::copy(&src, &dst).map_err(|err| Error::io("copy submission file", &dst, err))?;
+        write_entry(&source_root.join(rel), &dst, &kind)?;
     }
     Ok(())
 }
 
-/// Fingerprint the original bytes, including indentation and whitespace in literals.
+pub(crate) fn same_keep_files(left: &Path, right: &Path, keep: &[String]) -> bool {
+    let (Ok(a), Ok(b)) = (keep_entries(left, keep), keep_entries(right, keep)) else {
+        return false;
+    };
+    a.len() == b.len() && a.iter().all(|(path, kind)| match (kind, b.get(path)) {
+        (EntryKind::Directory(_), Some(EntryKind::Directory(_))) => true,
+        (EntryKind::Symlink(x), Some(EntryKind::Symlink(y))) => x == y,
+        (EntryKind::File(_), Some(EntryKind::File(_))) =>
+            matches!((fs::read(left.join(path)), fs::read(right.join(path))), (Ok(x), Ok(y)) if x == y),
+        _ => false,
+    })
+}
+
 pub(crate) fn hash_keep_files(root: &Path, keep: &[String]) -> Result<u64> {
     let mut hash = FNV_OFFSET_BASIS;
-    for raw in keep {
-        let rel = validate_keep_path(raw)?;
-        for &byte in rel.to_string_lossy().as_bytes() {
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(FNV_PRIME);
         }
-        let bytes =
-            fs::read(root.join(&rel)).map_err(|err| Error::io("hash keep file", &rel, err))?;
-        for byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
+    };
+    for (rel, kind) in keep_entries(root, keep)? {
+        feed(rel.as_os_str().as_encoded_bytes());
+        match kind {
+            EntryKind::Directory(_) => feed(b"\0d"),
+            EntryKind::Symlink(target) => {
+                feed(b"\0l");
+                feed(target.as_os_str().as_encoded_bytes());
+            }
+            EntryKind::File(_) => {
+                let bytes = fs::read(root.join(&rel))
+                    .map_err(|err| Error::io("hash keep file", &rel, err))?;
+                feed(b"\0f");
+                feed(&bytes.len().to_le_bytes());
+                feed(&bytes);
+            }
         }
     }
     Ok(hash)
