@@ -292,21 +292,26 @@ impl TurnTelemetry {
     }
 
     pub fn observe_json_line(&mut self, line: &str) {
+        self.try_observe_event(line);
+    }
+
+    pub(crate) fn try_observe_event(&mut self, line: &str) -> bool {
         if self.started_at.is_none() {
             self.started_at = Some(Instant::now());
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return;
+            return false;
         }
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-            return;
+            return false;
         };
         let Some(kind) = event.get("type").and_then(Value::as_str) else {
-            return;
+            return false;
         };
         let payload = event.get("payload").unwrap_or(&Value::Null);
         self.apply_event(kind, payload);
+        true
     }
 
     fn apply_event(&mut self, kind: &str, payload: &Value) {

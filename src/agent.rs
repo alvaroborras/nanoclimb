@@ -32,6 +32,12 @@ const TERMINAL_EXIT_POLL_MS: u64 = 25;
 const STDERR_DRAIN_WAIT_MS: u64 = 20;
 const STDERR_TAIL_MAX: usize = 1_000;
 
+#[derive(Debug)]
+pub(crate) struct NanocodeOptions {
+    pub(crate) args: Vec<String>,
+    pub(crate) orchestration: &'static str,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopReason {
     Completed,
@@ -53,7 +59,7 @@ pub(crate) struct LiveRefereeState<'a> {
     pub(crate) starting_score: f64,
     pub(crate) model: Option<&'a str>,
     pub(crate) thinking: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a NanocodeOptions,
     pub(crate) context_window_override: Option<u64>,
     pub(crate) consecutive_stalls: u32,
     pub(crate) wall_interval_secs: u64,
@@ -192,7 +198,7 @@ pub(crate) struct AgentTurnRequest<'a, 'h, 'r> {
     pub(crate) thinking: Option<&'a str>,
     pub(crate) ephemeral: bool,
     pub(crate) resume_session_id: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a NanocodeOptions,
     pub(crate) extra_path_dir: Option<&'a Path>,
     pub(crate) prior_cost: NanoUsd,
     pub(crate) cost_cap: Option<NanoUsd>,
@@ -240,6 +246,32 @@ fn command_exists_on_path(name: &str) -> bool {
         return false;
     };
     std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+/// Older Nanocode versions accept --json but still stream ordinary reply text.
+/// Only probe the CLI itself. Custom --nc adapters may only implement exec.
+pub(crate) fn check_event_stream(bin: &Path) -> Result<()> {
+    if !matches!(
+        bin.file_name().and_then(|n| n.to_str()),
+        Some("nanocode" | "nc" | "nanocode.exe" | "nc.exe")
+    ) {
+        return Ok(());
+    }
+    let help = Command::new(bin)
+        .args(["exec", "--help"])
+        .output()
+        .map_err(|err| Error::io("check nanocode exec --help", bin, err))?;
+    if !help.status.success()
+        || !String::from_utf8_lossy(&help.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("--json"))
+    {
+        return Err(Error::Usage(format!(
+            "{} does not advertise nanocode exec --json events. Budget tracking requires these events. Use --nc or NANOCLIMB_NC to select a compatible binary.",
+            bin.display()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<AgentTurnOutcome> {
@@ -336,20 +368,17 @@ fn build_exec_command(req: &AgentTurnRequest<'_, '_, '_>) -> Command {
     if let Some(thinking) = req.thinking.filter(|val| !val.is_empty()) {
         command.arg("--thinking").arg(thinking);
     }
-    for extra in req.extra_nc_args {
-        command.arg(extra);
-    }
-    if req
-        .extra_nc_args
-        .iter()
-        .any(|arg| arg == "--direct-tools" || arg.starts_with("--direct-tools="))
-    {
-        command.env("NANOCODE_CLAUDE_ORCHESTRATION", "direct");
-        command.env("NANOCODE_CODEX_ORCHESTRATION", "direct");
-    } else {
-        command.env_remove("NANOCODE_CLAUDE_ORCHESTRATION");
-        command.env_remove("NANOCODE_CODEX_ORCHESTRATION");
-    }
+    // nanocode 0.7 rejects the legacy --direct-tools argument.
+    command
+        .args(&req.extra_nc_args.args)
+        .env(
+            "NANOCODE_CLAUDE_ORCHESTRATION",
+            req.extra_nc_args.orchestration,
+        )
+        .env(
+            "NANOCODE_CODEX_ORCHESTRATION",
+            req.extra_nc_args.orchestration,
+        );
     if let Some(bin_dir) = req.extra_path_dir {
         let merged_path = prepend_path_env(bin_dir);
         command.env("PATH", merged_path);
@@ -415,7 +444,12 @@ fn pump_events(
                 if let Some(file) = log_file.as_deref_mut() {
                     drop(writeln!(file, "{line}"));
                 }
-                telemetry.observe_json_line(&line);
+                if !line.trim().is_empty() && !telemetry.try_observe_event(&line) {
+                    terminate_process_group(child);
+                    return Err(Error::Usage(
+                        "Expected nanocode exec --json events, received non-event output. Stopped to prevent untracked spending.".to_owned(),
+                    ));
+                }
                 if exceeded_cost_cap(req, &telemetry) {
                     terminate_process_group(child);
                     return Ok((StopReason::BudgetReached, telemetry, None));

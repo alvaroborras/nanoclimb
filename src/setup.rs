@@ -36,7 +36,7 @@ pub(crate) struct SetupOptions<'a> {
     pub(crate) hint_first_leg_override: Option<bool>,
     pub(crate) model: Option<&'a str>,
     pub(crate) thinking: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a crate::agent::NanocodeOptions,
     pub(crate) leg_budget_usd: NanoUsd,
     pub(crate) total_budget_usd: Option<NanoUsd>,
     pub(crate) setup_budget_cap: Option<NanoUsd>,
@@ -87,6 +87,7 @@ pub(crate) fn initialize_research_plan(
         );
     }
 
+    crate::agent::check_event_stream(opts.nc_bin)?;
     let setup_work = scratch_dir.join("setup-work");
     let setup_home_dir = scratch_dir.join("setup-home");
     remove_tree_force(&setup_work)?;
@@ -95,7 +96,7 @@ pub(crate) fn initialize_research_plan(
 
     writeln!(
         err_out,
-        "nanoclimb: running setup agent to identify submission file(s) and existing test command..."
+        "nanoclimb: running setup agent to identify submission paths and existing test command..."
     )
     .map_err(|err| Error::io("write setup status", Path::new("stderr"), err))?;
 
@@ -218,7 +219,7 @@ fn finalize_setup_artifacts(
     };
     if keep.is_empty() {
         return Err(Error::PlanInvalid(
-            "setup agent returned an empty `keep` submission file list".to_owned(),
+            "setup agent returned an empty `keep` submission path list".to_owned(),
         ));
     }
     let direction = opts
@@ -348,12 +349,12 @@ fn build_setup_prompt(opts: &SetupOptions<'_>) -> String {
         |goal| format!("User goal: {goal}"),
     );
     let keep_line = if opts.keep_override.is_empty() {
-        "Identify the minimal relative file path(s) that constitute a standalone submission \
+        "Identify the minimal relative file or directory paths that constitute a standalone submission \
          (`keep`). Everything else in the workspace will be deleted between runs."
             .to_owned()
     } else {
         format!(
-            "Submission files (`keep`) are fixed to: {:?}.",
+            "Submission paths (`keep`) are fixed to: {:?}.",
             opts.keep_override
         )
     };

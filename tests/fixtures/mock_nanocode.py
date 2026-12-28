@@ -27,7 +27,7 @@ while i < len(args):
     elif args[i] == "--resume":
         resume_id = args[i + 1]
         i += 2
-    elif args[i] in ("--model", "--thinking", "--direct-tools", "--claude-orchestration"):
+    elif args[i] in ("--model", "--thinking", "--claude-orchestration"):
         i += 2
     else:
         i += 1
@@ -38,15 +38,10 @@ if is_worker_turn:
     assert not ephemeral, "Worker turns run inside disposable per-leg NANOCODE_HOME without --ephemeral so --resume works!"
 else:
     assert ephemeral and resume_id is None, "Stateless helper calls must run with --ephemeral and without --resume!"
-has_direct_flag = "--direct-tools" in args
-if has_direct_flag:
-    assert (
-        os.environ.get("NANOCODE_CLAUDE_ORCHESTRATION") == "direct"
-    ), "expected NANOCODE_CLAUDE_ORCHESTRATION=direct when --direct-tools is active"
-else:
-    assert (
-        os.environ.get("NANOCODE_CLAUDE_ORCHESTRATION") != "direct"
-    ), "unexpected NANOCODE_CLAUDE_ORCHESTRATION=direct in --code-mode"
+assert "--direct-tools" not in args, "nanocode 0.7 rejects --direct-tools"
+mode = os.environ.get("NANOCODE_CODEX_ORCHESTRATION")
+assert mode in ("direct", "code-mode")
+assert os.environ.get("NANOCODE_CLAUDE_ORCHESTRATION") == mode
 os.chdir(work_dir)
 prompt = sys.stdin.read()
 
@@ -201,14 +196,14 @@ open("results.tsv", "w").write("1\t200\n")
 current_solver = open("solver.py").read()
 
 if "STALL_IGNORE_PEER" in current_solver:
-    subprocess.run(["nanoclimb-eval"], check=True)
+    subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.PIPE)
     emit(2, "tool.call", {"call_id": "c1", "tool": "Bash", "arguments": {}, "model_call_index": 1})
     emit(3, "run.completed", {"status": "completed", "cost_usd": 4.0, "cost_status": "reported_by_provider"})
     sys.exit(0)
 
 if "FAST_LEADER" in current_solver:
     open("solver.py", "w").write("def answer():\n    return 42\n\ndef cycles():\n    return 90  # LEADER_90\n")
-    subprocess.run(["nanoclimb-eval"], check=True)
+    subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.PIPE)
     emit(2, "tool.call", {"call_id": "c1", "tool": "Edit", "arguments": {}, "model_call_index": 1})
     emit(3, "run.completed", {"status": "completed", "cost_usd": 4.0, "cost_status": "reported_by_provider"})
     sys.exit(0)
@@ -219,7 +214,7 @@ if "return 1000" in current_solver:
     assert "Stretch target:" not in prompt, "Leg 1 should be unhinted when hint_first_leg=false"
     tmp_cand = os.path.join(os.environ["TMPDIR"], "out_of_tree_200.py")
     open(tmp_cand, "w").write("def answer():\n    return 42\n\ndef cycles():\n    return 200\n")
-    subprocess.run(["nanoclimb-eval", tmp_cand], check=True)
+    subprocess.run(["nanoclimb-eval", tmp_cand], check=True, stdout=subprocess.PIPE)
     assert "return 1000" in open("solver.py").read(), "work/solver.py stayed untouched at 1000!"
     seq = 2
     for step_i in range(9):
@@ -291,7 +286,7 @@ if "return 200" in current_solver:
     # Also verify no referee_events.jsonl was written inside leg_root even AFTER a referee check!
     assert not (parent / "referee_events.jsonl").exists(), "referee_events.jsonl leaked into leg_root!"
     open("solver.py", "w").write("def answer():\n    return 42\n\ndef cycles():\n    return 80\n")
-    subprocess.run(["nanoclimb-eval"], check=True)
+    subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.PIPE)
     emit(
         seq + 1,
         "run.completed",

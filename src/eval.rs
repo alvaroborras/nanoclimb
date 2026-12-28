@@ -860,6 +860,13 @@ fn stage_candidate_override(
     }
     if keep.len() == 1 {
         let rel = validate_keep_path(&keep[0])?;
+        if work_dir.join(&rel).is_dir() {
+            drop(remove_tree_force(&stage_dir));
+            return Err(Error::Usage(format!(
+                "candidate must be a directory containing {}",
+                rel.display()
+            )));
+        }
         let dst = stage_dir.join(&rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
@@ -876,7 +883,7 @@ fn stage_candidate_override(
     let matching: Vec<PathBuf> = keep
         .iter()
         .filter_map(|k| validate_keep_path(k).ok())
-        .filter(|rel| rel.file_name() == cand_name)
+        .filter(|rel| rel.file_name() == cand_name && stage_dir.join(rel).is_file())
         .collect();
     let [target_rel] = matching.as_slice() else {
         drop(remove_tree_force(&stage_dir));

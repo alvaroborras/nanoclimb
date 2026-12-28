@@ -214,7 +214,7 @@ impl Plan {
     pub fn validate(&self) -> Result<()> {
         if self.keep.is_empty() {
             return Err(Error::PlanInvalid(
-                "keep must list at least one submission file".to_owned(),
+                "keep must list at least one submission path".to_owned(),
             ));
         }
         let mut seen_keep = BTreeSet::new();
@@ -222,7 +222,7 @@ impl Plan {
             let norm = validate_keep_path(path)?;
             if !seen_keep.insert(norm) {
                 return Err(Error::PlanInvalid(format!(
-                    "duplicate submission file in keep: {path}"
+                    "duplicate submission path in keep: {path}"
                 )));
             }
         }
