@@ -83,7 +83,7 @@ pub(crate) struct RefereeEvalParams<'a> {
     pub(crate) starting_score: f64,
     pub(crate) model: Option<&'a str>,
     pub(crate) thinking: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a crate::agent::NanocodeOptions,
     pub(crate) steps: &'a [StepDigest],
     pub(crate) live_context_tokens: u64,
     pub(crate) elapsed_secs: f64,
@@ -432,7 +432,7 @@ pub(crate) struct StretchHintRequest<'a> {
     pub(crate) tier: HintTier,
     pub(crate) model: Option<&'a str>,
     pub(crate) thinking: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a crate::agent::NanocodeOptions,
     pub(crate) tag_id: u64,
 }
 

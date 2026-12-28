@@ -36,7 +36,7 @@ pub(crate) struct SetupOptions<'a> {
     pub(crate) hint_first_leg_override: Option<bool>,
     pub(crate) model: Option<&'a str>,
     pub(crate) thinking: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a crate::agent::NanocodeOptions,
     pub(crate) leg_budget_usd: NanoUsd,
     pub(crate) total_budget_usd: Option<NanoUsd>,
     pub(crate) setup_budget_cap: Option<NanoUsd>,
@@ -87,6 +87,7 @@ pub(crate) fn initialize_research_plan(
         );
     }
 
+    crate::agent::check_event_stream(opts.nc_bin)?;
     let setup_work = scratch_dir.join("setup-work");
     let setup_home_dir = scratch_dir.join("setup-home");
     remove_tree_force(&setup_work)?;

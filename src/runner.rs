@@ -127,7 +127,7 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) models: &'a [String],
     pub(crate) thinking: Option<&'a str>,
     pub(crate) referee_thinking: Option<&'a str>,
-    pub(crate) extra_nc_args: &'a [String],
+    pub(crate) extra_nc_args: &'a crate::agent::NanocodeOptions,
     pub(crate) workers: u32,
     pub(crate) swarm_mode: SwarmMode,
     pub(crate) seed_dirs: &'a [PathBuf],

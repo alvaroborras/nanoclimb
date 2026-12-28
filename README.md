@@ -50,7 +50,7 @@ Host State (.nanoclimb/ — strictly outside worker leg_root)
    - Resets fire only when `decision == "RESET" && plateau_score >= 80`, reaping the entire process group cleanly.
    - Consecutive stalled waves keep the calibrated `80` bar fixed (avoiding LLM score-quantization ceilings near `~88`) and instead add **`+10%` mechanical context-window headroom** (`0% -> 10% -> 20% -> 30% -> 40%`) before referee checks begin.
 5. **Direct Native Tool Orchestration, High-Width Swarm Concurrency & Live Hot-Editable Budgets**:
-   - Direct native tools (`--direct-tools Edit,Write,Read,Bash` with `NANOCODE_CLAUDE_ORCHESTRATION=direct` and `NANOCODE_CODEX_ORCHESTRATION=direct`) are enabled by default; pass `--code-mode` to opt into `nanocode` JS Code-Mode (`TurnTelemetry` deduplicates outer `exec` wrappers and parallel tool spans automatically in both modes).
+   - Direct tool calls (`--direct-tools` with `NANOCODE_CLAUDE_ORCHESTRATION=direct` and `NANOCODE_CODEX_ORCHESTRATION=direct`) are enabled by default; pass `--code-mode` to opt into `nanocode` JS Code-Mode (`TurnTelemetry` deduplicates outer `exec` wrappers and parallel tool spans automatically in both modes).
    - `LivePoolBudget` tracks committed and in-flight nano-USD across all worker threads in real time, sizing Wave-1 reservations by empirical rolling spend rather than locking the full `$45` outer per-leg safety cap up front so high-width pools (`K = 12..32+`) launch all workers concurrently. Editing `total_budget_usd` in `.nanoclimb/plan.json` updates a live pool's ceiling immediately without restarting.
 
 ---
@@ -104,6 +104,8 @@ nanoclimb eval --best
 
 ## CLI Reference
 
+Use a Nanocode build whose `nanocode exec --help` lists `--json` for agent events. Set `NANOCLIMB_NC` or pass `--nc PATH` to select the binary. Nanocode 0.7.0 can accept the flag while printing ordinary replies, which leaves usage untracked. Nanoclimb checks the CLI and stops on malformed output. Budgets use reported or estimated costs, and calls already in flight can exceed the remaining budget.
+
 ```text
 usage:
   nanoclimb [OPTIONS] [GOAL...]         setup (if needed) and run dynamic clean-reset legs
@@ -121,7 +123,7 @@ usage:
 | `--model MODEL` | `nanocode` default | Worker, referee, and stretch-hint model (repeatable to round-robin across legs) |
 | `--thinking LEVEL` | `nanocode` default | Thinking effort forwarded to worker `nanocode exec` |
 | `--referee-thinking LVL` | `medium` | Thinking effort for stateless referee & stretch-hint calls |
-| `--direct-tools` / `--code-mode` | `--direct-tools` | Offer `Edit,Write,Read,Bash` natively vs. `nanocode` JS Code-Mode |
+| `--direct-tools` / `--code-mode` | `--direct-tools` | Request direct tool calls vs. `nanocode` JS Code-Mode |
 | `--no-codesign` / `--codesign` | `--no-codesign` | Strip `nanocode` one-shot SWE prompt & wrap-up nudges vs. keeping `codesign` mode |
 | `--workers N` | `1` | Parallel worker slots (`>1` runs asynchronous greedy global-best swarm) |
 | `--swarm-mode MODE` | `greedy` | `greedy` (shared global best + mid-leg promotion) or `isolated` (independent chains) |

@@ -9,7 +9,7 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    agent::resolve_nanocode_binary,
+    agent::{NanocodeOptions, resolve_nanocode_binary},
     cost::NanoUsd,
     error::{Error, Result},
     eval::{evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
@@ -65,7 +65,7 @@ options:
       --setup-model MODEL          model for the upfront Setup Agent if needed (default: first --model)
       --thinking LEVEL             thinking level forwarded to worker nanocode exec
       --referee-thinking LVL       thinking level for stateless referee & stretch-hint calls (default: medium)
-      --direct-tools               offer Edit,Write,Read,Bash directly (enabled by default)
+      --direct-tools               request direct tool calls (enabled by default)
       --code-mode                  use nanocode JS Code-Mode instead of direct native tools
       --no-codesign                strip one-shot SWE prompt & wrap-up nudges in nanocode exec (enabled by default)
       --codesign                   keep nanocode's default codesign prompt & finish-check additions
@@ -247,7 +247,7 @@ impl ParsedArgs {
         Ok(None)
     }
 
-    fn collect_nc_args(&self) -> Result<Vec<String>> {
+    fn collect_nc_args(&self) -> Result<NanocodeOptions> {
         if self.flag("direct-tools") && self.flag("code-mode") {
             return Err(Error::Usage(
                 "cannot set both --direct-tools and --code-mode".to_owned(),
@@ -259,13 +259,6 @@ impl ParsedArgs {
             ));
         }
         let mut args = self.many("nc-arg");
-        let already_sets_direct = args
-            .iter()
-            .any(|arg| arg == "--direct-tools" || arg.starts_with("--direct-tools="));
-        if !self.flag("code-mode") && !already_sets_direct {
-            args.push("--direct-tools".to_owned());
-            args.push("Edit,Write,Read,Bash".to_owned());
-        }
         let already_sets_codesign = args.iter().any(|arg| {
             arg == "--no-codesign"
                 || arg.starts_with("--no-codesign=")
@@ -275,7 +268,14 @@ impl ParsedArgs {
         if !self.flag("codesign") && !already_sets_codesign {
             args.push("--no-codesign".to_owned());
         }
-        Ok(args)
+        Ok(NanocodeOptions {
+            args,
+            orchestration: if self.flag("code-mode") {
+                "code-mode"
+            } else {
+                "direct"
+            },
+        })
     }
 }
 
@@ -620,6 +620,7 @@ fn execute_legs(
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
 
+    crate::agent::check_event_stream(&nc_bin)?;
     run_research_loop(
         &RunOptions {
             workspace,

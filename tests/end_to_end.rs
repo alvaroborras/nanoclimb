@@ -334,7 +334,7 @@ if not marker.exists():
     sys.stderr.write("transient upstream 502\n")
     sys.exit(1)
 open("solver.py", "w").write("def answer():\n    return 42\n\ndef cycles():\n    return 150\n")
-subprocess.run(["nanoclimb-eval"], check=True)
+subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.PIPE)
 subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
 print(json.dumps({"protocol_version":1,"request_id":"r1","seq":1,"type":"input.accepted","payload":{"session_id":"s-bad"}}), flush=True)
 print(json.dumps({"protocol_version":1,"request_id":"r1","seq":2,"type":"tool.call","payload":{"call_id":"c1","tool":"Bash","arguments":{"command":"nanoclimb-eval"}}}), flush=True)
@@ -2213,4 +2213,47 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
     assert_eq!(legs[1]["turns"].as_u64(), Some(1));
 
     drop(remove_tree_force(&root));
+}
+
+#[test]
+#[cfg(unix)]
+fn rejects_nanocode_without_event_stream_before_starting_workers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = make_temp_dir("missing-json-events");
+    let repo = stage_sample_repo(&root);
+    let nc = root.join("nanocode");
+    fs::write(
+        &nc,
+        r#"#!/bin/sh
+if [ "$2" = "--help" ]; then
+    echo 'Usage: nanocode exec [OPTIONS] [PROMPT]'
+    echo '  --log-format <pretty, compact, json>'
+    exit 0
+fi
+echo 'This would be an unmetered worker'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&nc, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_nanoclimb"))
+        .current_dir(&repo)
+        .args([
+            "--nc",
+            nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            "echo SCORE: 1000",
+            "--min",
+            "--yes",
+            "--legs",
+            "1",
+            "--no-referee",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exec --json"));
+    assert!(!repo.join(".nanoclimb/logs/leg-0001.jsonl").exists());
+    remove_tree_force(&root).unwrap();
 }
